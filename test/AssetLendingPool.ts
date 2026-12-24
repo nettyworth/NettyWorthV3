@@ -49,6 +49,7 @@ describe("AssetLendingPool", async function () {
   const adminAddress = walletAdmin.account.address;
   const borrowerAddress = walletBorrower.account.address;
   const sellerAddress = walletSeller.account.address;
+  const treasuryAddress = walletOther.account.address;
 
   async function deploy() {
     // PermissionManager
@@ -146,14 +147,31 @@ describe("AssetLendingPool", async function () {
     });
     await pool.write.deposit([POOL_SEED], { account: walletAdmin.account });
 
-    // Set a fake marketplace address on config so financeMarketplacePurchase can verify listing sigs.
-    const fakeMarketplace =
-      "0xDeaDbeefdEAdbeefdEadbEEFdeadbeEFdEaDbeeF" as Address;
+    // Stand-in marketplace: the pool verifies listing signatures against its address and
+    // reads the collectible fee and treasury through it, so it must be a real contract.
+    const feeImpl = await viem.deployContract("FeeController");
+    const feeProxy = await viem.deployContract("ERC1967ProxyHelper", [
+      feeImpl.address,
+      encodeFunctionData({
+        abi: feeImpl.abi,
+        functionName: "initialize",
+        args: [pm.address, treasuryAddress],
+      }),
+    ]);
+    const feeController = await viem.getContractAt(
+      "FeeController",
+      feeProxy.address,
+    );
+    const marketplace = await viem.deployContract("MockMarketplaceFeeSource", [
+      feeController.address,
+      treasuryAddress,
+    ]);
+    const fakeMarketplace = marketplace.address;
     await config.write.setMarketplace([fakeMarketplace], {
       account: walletAdmin.account,
     });
 
-    return { pm, usdc, nft, pool, config, fakeMarketplace };
+    return { pm, usdc, nft, pool, config, feeController, fakeMarketplace };
   }
 
   // ---------------------------------------------------------------------------
@@ -443,8 +461,9 @@ describe("AssetLendingPool", async function () {
   // =========================================================================
 
   describe("financeMarketplacePurchase", async function () {
-    it("seller receives listing price, NFT loaned to buyer, repay returns NFT", async function () {
-      const { usdc, nft, pool, config, fakeMarketplace } = await deploy();
+    it("seller receives price minus fee and royalty, NFT loaned to buyer, repay returns NFT", async function () {
+      const { usdc, nft, pool, config, feeController, fakeMarketplace } =
+        await deploy();
       const tokenId = await mintNFT(nft, sellerAddress);
       await config.write.setAppraisal([tokenId, APPRAISAL_VALUE, 0n, 0n], {
         account: walletAdmin.account,
@@ -483,11 +502,16 @@ describe("AssetLendingPool", async function () {
         { account: walletBorrower.account },
       );
 
-      // Seller received full listing price
+      // Seller received the listing price minus the sale fee (5%) and royalty (2.5%)
+      const [fee] = await feeController.read.getCollectibleFee([listingPrice]);
+      const [, royalty] = await nft.read.royaltyInfo([tokenId, listingPrice]);
+      assert.equal(fee, (listingPrice * 500n) / 10000n);
+      assert.equal(royalty, (listingPrice * 250n) / 10000n);
       assert.equal(
         (await usdc.read.balanceOf([sellerAddress])) - sellerBefore,
-        listingPrice,
+        listingPrice - fee - royalty,
       );
+      assert.equal(await usdc.read.balanceOf([treasuryAddress]), fee);
       // NFT in pool, Loaned
       assert.equal(
         getAddress(await nft.read.ownerOf([tokenId])),
