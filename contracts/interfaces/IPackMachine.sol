@@ -107,7 +107,7 @@ interface IPackMachine {
 
     /// @notice Re-deposit NFTs from BuybackPool or AssetLendingPool back into pack pools.
     ///         The dormant packTokenTier map restores per-pack tiers automatically.
-    ///         The tiers param provides a fallback for any pack with no dormant tier record.
+    ///         The tiers param is used only for a card with no eligible pack left (pack 0).
     function depositFromPool(
         uint256[] calldata tokenIds,
         uint8[] calldata tiers,

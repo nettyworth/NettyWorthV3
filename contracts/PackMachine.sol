@@ -487,8 +487,8 @@ contract PackMachine is
     /// @dev Only callable by authorized pool depositors (BuybackPool or AssetLendingPool).
     ///      The dormant `eligibility[tokenId]` mask and `packTokenTier[tokenId][p]` records
     ///      retained from the token's previous win are used to restore it to the correct
-    ///      per-(pack,tier) pools automatically. The `tiers` param provides a fallback tier
-    ///      for any pack whose dormant tier record was not set (e.g. first deposit via this path).
+    ///      per-(pack,tier) pools automatically. The `tiers` param is used only for a
+    ///      card with no eligible pack left, which goes to pack 0 at that tier.
     ///      Any mask bits referencing packs added after the win are silently cleared.
     function depositFromPool(
         uint256[] calldata tokenIds,
@@ -523,20 +523,17 @@ contract PackMachine is
             $.inCustody[tokenId] = true;
             // eligibility mask is already set (dormant); no need to re-write.
 
-            // Re-add to each eligible pack, resolving tier from the dormant registry with fallback.
+            // Re-add to each eligible pack at its remembered tier. A remembered 0 is Base, not
+            // "unset": the supplied tier only applies to a card with no mask, handled above.
             uint256 m = mask;
             while (m != 0) {
                 uint256 p = PackPoolLib.lsb(m);
-                uint8 t = $.packTokenTier[tokenId][p];
-                if (t == 0 && tiers[i] < NUM_TIERS) {
-                    // No dormant tier for this pack — use the supplied fallback and persist it.
-                    // (getTier returns 0 for unset AND for Base tier, so we only apply the
-                    // fallback when the token hasn't been placed in this pack before. For Base
-                    // tier (0) the dormant registry already returns 0 correctly — no override.)
-                    $.packTokenTier[tokenId][p] = tiers[i];
-                    t = tiers[i];
-                }
-                PackPoolLib.addToPackPool($, tokenId, p, t);
+                PackPoolLib.addToPackPool(
+                    $,
+                    tokenId,
+                    p,
+                    $.packTokenTier[tokenId][p]
+                );
                 m &= m - 1;
             }
             $.eligibility[tokenId] = mask;

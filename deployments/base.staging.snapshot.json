@@ -40,7 +40,7 @@
   },
   "BuybackPool": {
     "proxy": "0x778e60808a37faabd61446a4ed29c11ff6d64698",
-    "implementation": "0x591fb8f6377f4f629e41a132692a8931be1619e7",
+    "implementation": "0x2242f93079edd692f0ef1fee69acdd87a454ab28",
     "permissionManager": "0xC4816911a267B27F4509929Be4Fc4516BDe7eC1D",
     "assetNFT": "0x27b125fB73094e53741b850ad779a746a59B089A",
     "paymentToken": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -48,13 +48,20 @@
     "factory": "0x2Dd68af36e7001690d2c815B68103d7FA81E20D1",
     "defaultBuybackBps": 8000,
     "deployedAt": "2026-07-06T16:52:58.858Z",
-    "upgradedAt": "2026-07-08T03:23:43.944Z",
+    "upgradedAt": "2026-12-24T09:23:19.515Z",
     "upgradeHistory": [
       {
         "previousImplementation": "0x5B2f269426359471CA9AdE59166CeC63302F99CA",
         "newImplementation": "0x591fb8f6377f4f629e41a132692a8931be1619e7",
         "upgradedAt": "2026-07-08T03:23:43.943Z",
         "txHash": "0x21f76610d32bb9a941e1c18e18a3f8dac4ec25afb0a2ddaefd9f799fc1caf883",
+        "upgradeCalldata": "0x"
+      },
+      {
+        "previousImplementation": "0xDDd8e4dD76474cF07F3f70CcE08e3e23778aB5db",
+        "newImplementation": "0x2242f93079edd692f0ef1fee69acdd87a454ab28",
+        "upgradedAt": "2026-12-24T09:23:19.513Z",
+        "txHash": "0xcea7a60696312efe91e076354a1721c98082f15c56ea236d2f457c1b5f8517a6",
         "upgradeCalldata": "0x"
       }
     ]

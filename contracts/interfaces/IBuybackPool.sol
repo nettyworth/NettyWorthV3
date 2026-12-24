@@ -38,6 +38,33 @@ interface IBuybackPool {
     ///         PackMachine has been deregistered. Admin must call rescueNFT to recover.
     event TokenStuck(uint256 indexed tokenId, address indexed sourceMachine);
 
+    /// @notice Emitted when a card is back in its source PackMachine: during the buyback if it
+    ///         was not held, or at the end of its hold.
+    event TokenRedeposited(
+        uint256 indexed tokenId,
+        address indexed sourcePackMachine,
+        uint8 tier
+    );
+
+    /// @notice Emitted when a bought-back card starts its hold instead of returning to the
+    ///         packs.
+    event TokenHeld(
+        uint256 indexed tokenId,
+        address indexed sourcePackMachine,
+        uint256 releaseAt
+    );
+    event HoldDurationUpdated(uint32 oldDuration, uint32 newDuration);
+    event DefaultTierMinimumsUpdated(uint16[6] minimums);
+    event PackTierMinimumsUpdated(
+        address indexed machine,
+        uint256 indexed packId,
+        uint16[6] minimums
+    );
+    event PackTierMinimumsCleared(
+        address indexed machine,
+        uint256 indexed packId
+    );
+
     // =========================================================================
     // Pack-opening registration
     // =========================================================================
@@ -115,6 +142,58 @@ interface IBuybackPool {
     /// @param tokenId The AssetNFT token ID to sell back.
     /// @param codeId  keccak256 of the off-chain promo-code string; bytes32(0) means no boost.
     function buyback(uint256 tokenId, bytes32 codeId) external;
+
+    // =========================================================================
+    // Hold (cool-off) after a buyback
+    // =========================================================================
+
+    /// @notice Return held cards to their source PackMachine once their hold is over, or
+    ///         earlier if a tier has run short. Open to anyone; works while paused. Cards that
+    ///         cannot be released yet are skipped.
+    /// @param tokenIds Up to 50 token IDs.
+    /// @return released Per token, whether it went back to its machine.
+    function releaseHeld(
+        uint256[] calldata tokenIds
+    ) external returns (bool[] memory released);
+
+    /// @notice Set how long a bought-back card waits before it returns to the packs, in
+    ///         seconds. Applies to cards already held too. 0 turns the hold off. Max 1 day.
+    function setHoldDuration(uint32 duration) external;
+
+    /// @notice Set the cards that must stay in each tier (index = tier) for a card to be
+    ///         held, for every pack without its own minimums. At least one always stays.
+    function setDefaultTierMinimums(uint16[6] calldata minimums) external;
+
+    /// @notice Replace the default tier minimums for one pack.
+    function setPackTierMinimums(
+        address machine,
+        uint256 packId,
+        uint16[6] calldata minimums
+    ) external;
+
+    /// @notice Put a pack back on the default tier minimums.
+    function clearPackTierMinimums(address machine, uint256 packId) external;
+
+    function getHoldDuration() external view returns (uint32);
+
+    /// @notice Every card in its hold, with the time it was bought back.
+    function getHeldTokens()
+        external
+        view
+        returns (uint256[] memory tokenIds, uint64[] memory heldAt);
+
+    /// @notice Whether a card is held, and when its hold ends (0 if not held).
+    function getHold(
+        uint256 tokenId
+    ) external view returns (bool held, uint256 releaseAt);
+
+    function getDefaultTierMinimums() external view returns (uint16[6] memory);
+
+    /// @notice The tier minimums in force for a pack, and whether they are its own.
+    function getTierMinimums(
+        address machine,
+        uint256 packId
+    ) external view returns (uint16[6] memory minimums, bool isOverride);
 
     // =========================================================================
     // Admin — funding

@@ -9,10 +9,12 @@ import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/Pau
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {PermissionConsumer} from "./PermissionConsumer.sol";
 import {Roles} from "./lib/Roles.sol";
 import {IPackMachine} from "./interfaces/IPackMachine.sol";
 import {IPackMachineFactory} from "./interfaces/IPackMachineFactory.sol";
+import {IPackRegistry} from "./interfaces/IPackRegistry.sol";
 import {IPromoCodeRegistry} from "./interfaces/IPromoCodeRegistry.sol";
 import {IAssetNFT} from "./interfaces/IAssetNFT.sol";
 import {IBuybackPool} from "./interfaces/IBuybackPool.sol";
@@ -27,7 +29,10 @@ import {IBuybackPool} from "./interfaces/IBuybackPool.sol";
 ///         FMV mode:   Payout = appraisalValue      × buybackBps / 10000
 ///         Spend mode: Payout = amountPaidPerCard   × buybackBps / 10000
 ///
-///         Bought-back NFTs are automatically re-deposited into their source PackMachine clone.
+///         Bought-back NFTs return to their source PackMachine clone. With a hold duration
+///         set, a card first waits in this pool for that long (the "cool-off"), so it cannot
+///         be pulled again right after its sale, and `releaseHeld` then returns it. The hold
+///         is skipped whenever it would leave a pack tier short of cards.
 ///
 /// @dev    Buyback rate can be set globally (defaultBuybackBps) or per-PackMachine
 ///         (packMachineBuybackBps); per-machine override takes precedence.
@@ -45,6 +50,7 @@ contract BuybackPool is
     PausableUpgradeable
 {
     using SafeERC20 for IERC20;
+    using EnumerableSet for EnumerableSet.UintSet;
 
     // =========================================================================
     // Storage (ERC-7201)
@@ -73,6 +79,12 @@ contract BuybackPool is
         ///      mask instead. Appended at struct end (fits in the slot shared with
         ///      amountPaidPerCard) to preserve storage layout on upgrade.
         uint32 packIdPlusOne;
+    }
+
+    /// @dev Tier minimums of one pack that replace the default ones.
+    struct TierMinimumsOverride {
+        bool isSet;
+        uint16[6] minimums;
     }
 
     /// @custom:storage-location erc7201:nettyworth.storage.BuybackPool
@@ -107,6 +119,18 @@ contract BuybackPool is
         /// @dev Cumulative protocol fees routed to financeWallet across all buybacks.
         ///      Appended at struct end to preserve ERC-7201 storage layout on upgrade.
         uint256 totalFeesCollected;
+        /// @dev Seconds a bought-back card waits in this pool. 0 = no hold (default after
+        ///      upgrade). The fields from here on are appended to preserve the ERC-7201
+        ///      storage layout on upgrade.
+        uint32 holdDuration;
+        /// @dev Cards that must stay behind in each tier for a card to be held. Used for
+        ///      every pack without an override.
+        uint16[6] defaultTierMinimums;
+        mapping(address machine => mapping(uint256 packId => TierMinimumsOverride)) packTierMinimums;
+        /// @dev When each held card was bought back. Storing the start rather than the end
+        ///      makes a shorter holdDuration apply to cards that are already held.
+        mapping(uint256 tokenId => uint64) heldAt;
+        EnumerableSet.UintSet heldTokens;
     }
 
     // keccak256(abi.encode(uint256(keccak256("nettyworth.storage.BuybackPool")) - 1)) & ~bytes32(uint256(0xff))
@@ -191,6 +215,27 @@ contract BuybackPool is
         uint256 fee
     );
 
+    /// @notice Emitted when a bought-back card starts its hold instead of returning to the
+    ///         packs. `TokenRedeposited` marks the end of the hold.
+    /// @param releaseAt When the hold ends at the duration in force now. A later change of
+    ///                  the duration moves it, and a tier running short ends it early.
+    event TokenHeld(
+        uint256 indexed tokenId,
+        address indexed sourcePackMachine,
+        uint256 releaseAt
+    );
+    event HoldDurationUpdated(uint32 oldDuration, uint32 newDuration);
+    event DefaultTierMinimumsUpdated(uint16[6] minimums);
+    event PackTierMinimumsUpdated(
+        address indexed machine,
+        uint256 indexed packId,
+        uint16[6] minimums
+    );
+    event PackTierMinimumsCleared(
+        address indexed machine,
+        uint256 indexed packId
+    );
+
     // =========================================================================
     // Errors
     // =========================================================================
@@ -215,7 +260,17 @@ contract BuybackPool is
     /// @notice packId does not fit the pack bitmask used for pack-bound buyback codes.
     error BuybackPool__InvalidPackId(uint256 packId);
 
+    error BuybackPool__HoldTooLong(uint32 duration, uint32 max);
+    error BuybackPool__UnknownPack(address machine, uint256 packId);
+    error BuybackPool__BatchTooLarge(uint256 size, uint256 max);
+    error BuybackPool__OnlySelf();
+    /// @dev Never leaves this contract: tells the caller of `redepositUnlessHoldable` that no
+    ///      tier needs the card, and undoes the trial deposit.
+    error BuybackPool__HoldAllowed();
+
     uint16 private constant BPS_PRECISION = 10000;
+    uint32 private constant MAX_HOLD_DURATION = 1 days;
+    uint256 private constant MAX_BATCH = 50;
 
     // =========================================================================
     // Constructor
@@ -372,6 +427,59 @@ contract BuybackPool is
     }
 
     // =========================================================================
+    // Core: hold & release
+    // =========================================================================
+
+    /// @notice Return held cards to their source PackMachine.
+    /// @dev    Open to anyone, and not gated by pause: a card can only go back to the machine
+    ///         it came from, and only when its hold is over or a tier needs it.
+    ///         Cards that are not held, still in their hold, or whose source is no longer a
+    ///         PackMachine are skipped. A failing deposit of a card that is due reverts.
+    /// @param tokenIds Up to 50 token IDs.
+    /// @return released Per token, whether it went back to its machine.
+    function releaseHeld(
+        uint256[] calldata tokenIds
+    ) external nonReentrant returns (bool[] memory released) {
+        uint256 count = tokenIds.length;
+        if (count > MAX_BATCH)
+            revert BuybackPool__BatchTooLarge(count, MAX_BATCH);
+
+        BuybackPoolStorage storage $ = _getStorage();
+        released = new bool[](count);
+        for (uint256 i; i < count; ++i) {
+            uint256 tokenId = tokenIds[i];
+            if (!$.heldTokens.contains(tokenId)) continue;
+            if (!_isPackMachine($, $.tokenInfo[tokenId].sourcePackMachine))
+                continue;
+
+            if (block.timestamp >= $.heldAt[tokenId] + $.holdDuration) {
+                _redeposit($, tokenId);
+            } else {
+                // A tier may have run short since the card was held. Nothing is lost if this
+                // fails: the card is tried again once its hold is over.
+                try this.redepositUnlessHoldable(tokenId) {} catch {
+                    continue;
+                }
+            }
+            _clearHold($, tokenId);
+            released[i] = true;
+        }
+    }
+
+    /// @notice Internal step of `buyback` and `releaseHeld`: deposits the card, then reverts
+    ///         with `BuybackPool__HoldAllowed` if every tier can spare it.
+    /// @dev    A PackMachine only reveals a card's tier in each pack while it holds the card,
+    ///         and deployed clones cannot be changed. So the card is deposited, the tiers are
+    ///         read, and the revert undoes the deposit. External because only an external call
+    ///         can be undone; it accepts no caller but this contract.
+    function redepositUnlessHoldable(uint256 tokenId) external {
+        if (msg.sender != address(this)) revert BuybackPool__OnlySelf();
+        BuybackPoolStorage storage $ = _getStorage();
+        _redeposit($, tokenId);
+        if (!_isNeededInPacks($, tokenId)) revert BuybackPool__HoldAllowed();
+    }
+
+    // =========================================================================
     // Admin — funding
     // =========================================================================
 
@@ -482,6 +590,53 @@ contract BuybackPool is
         $.promoCodeRegistry = registry;
     }
 
+    /// @notice Set how long a bought-back card waits before it returns to the packs.
+    ///         Applies to cards already held too. 0 turns the hold off. Max 1 day.
+    function setHoldDuration(
+        uint32 duration
+    ) external onlyProtocolRole(Roles.PACK_OPERATOR_ROLE) {
+        if (duration > MAX_HOLD_DURATION)
+            revert BuybackPool__HoldTooLong(duration, MAX_HOLD_DURATION);
+        BuybackPoolStorage storage $ = _getStorage();
+        emit HoldDurationUpdated($.holdDuration, duration);
+        $.holdDuration = duration;
+    }
+
+    /// @notice Set the cards that must stay in each tier (index = tier) for a card to be
+    ///         held, for every pack without its own minimums. 0 still keeps one card: a hold
+    ///         never empties a tier.
+    function setDefaultTierMinimums(
+        uint16[6] calldata minimums
+    ) external onlyProtocolRole(Roles.PACK_OPERATOR_ROLE) {
+        _getStorage().defaultTierMinimums = minimums;
+        emit DefaultTierMinimumsUpdated(minimums);
+    }
+
+    /// @notice Replace the default tier minimums for one pack.
+    function setPackTierMinimums(
+        address machine,
+        uint256 packId,
+        uint16[6] calldata minimums
+    ) external onlyProtocolRole(Roles.PACK_OPERATOR_ROLE) {
+        BuybackPoolStorage storage $ = _getStorage();
+        if (packId >= _packRegistry($).getPackCount(machine))
+            revert BuybackPool__UnknownPack(machine, packId);
+        $.packTierMinimums[machine][packId] = TierMinimumsOverride({
+            isSet: true,
+            minimums: minimums
+        });
+        emit PackTierMinimumsUpdated(machine, packId, minimums);
+    }
+
+    /// @notice Put a pack back on the default tier minimums.
+    function clearPackTierMinimums(
+        address machine,
+        uint256 packId
+    ) external onlyProtocolRole(Roles.PACK_OPERATOR_ROLE) {
+        delete _getStorage().packTierMinimums[machine][packId];
+        emit PackTierMinimumsCleared(machine, packId);
+    }
+
     /// @notice Register or deregister a PackMachine as an authorized token source.
     function registerPackMachine(
         address machine,
@@ -533,17 +688,16 @@ contract BuybackPool is
         emit Withdrawal(to, amount);
     }
 
-    /// @notice Rescue a stuck NFT held by the pool (e.g. after a failed re-deposit).
+    /// @notice Rescue an NFT from the pool: a stuck one (e.g. after a failed re-deposit), or
+    ///         one in its hold, which ends with the rescue.
     function rescueNFT(
         uint256 tokenId,
         address to
     ) external onlyProtocolRole(Roles.DEFAULT_ADMIN_ROLE) {
         if (to == address(0)) revert BuybackPool__ZeroAddress();
-        IERC721(_getStorage().assetNFT).transferFrom(
-            address(this),
-            to,
-            tokenId
-        );
+        BuybackPoolStorage storage $ = _getStorage();
+        _clearHold($, tokenId);
+        IERC721($.assetNFT).transferFrom(address(this), to, tokenId);
     }
 
     // =========================================================================
@@ -632,6 +786,52 @@ contract BuybackPool is
         uint256 tokenId
     ) external view returns (uint128) {
         return _getStorage().tokenInfo[tokenId].amountPaidPerCard;
+    }
+
+    /// @notice Seconds a bought-back card waits before it returns to the packs (0 = off).
+    function getHoldDuration() external view returns (uint32) {
+        return _getStorage().holdDuration;
+    }
+
+    /// @notice Every card in its hold, with the time it was bought back.
+    function getHeldTokens()
+        external
+        view
+        returns (uint256[] memory tokenIds, uint64[] memory heldAt)
+    {
+        BuybackPoolStorage storage $ = _getStorage();
+        tokenIds = $.heldTokens.values();
+        heldAt = new uint64[](tokenIds.length);
+        for (uint256 i; i < tokenIds.length; ++i)
+            heldAt[i] = $.heldAt[tokenIds[i]];
+    }
+
+    /// @notice One card's hold.
+    /// @return held      Whether the card is waiting in this pool.
+    /// @return releaseAt When its hold ends at the current duration (0 if not held).
+    function getHold(
+        uint256 tokenId
+    ) external view returns (bool held, uint256 releaseAt) {
+        BuybackPoolStorage storage $ = _getStorage();
+        if (!$.heldTokens.contains(tokenId)) return (false, 0);
+        return (true, uint256($.heldAt[tokenId]) + $.holdDuration);
+    }
+
+    function getDefaultTierMinimums() external view returns (uint16[6] memory) {
+        return _getStorage().defaultTierMinimums;
+    }
+
+    /// @notice The tier minimums in force for a pack.
+    /// @return minimums   Its own minimums if set, else the default ones.
+    /// @return isOverride Whether the pack has its own minimums.
+    function getTierMinimums(
+        address machine,
+        uint256 packId
+    ) external view returns (uint16[6] memory minimums, bool isOverride) {
+        BuybackPoolStorage storage $ = _getStorage();
+        TierMinimumsOverride storage o = $.packTierMinimums[machine][packId];
+        if (o.isSet) return (o.minimums, true);
+        return ($.defaultTierMinimums, false);
     }
 
     // =========================================================================
@@ -726,9 +926,6 @@ contract BuybackPool is
         $.totalSellerPaid += sellerAmount;
         $.totalFeesCollected += fee;
 
-        uint8 tier = info.tier;
-        address sourceMachine = info.sourcePackMachine;
-
         // Pull NFT from user.
         IERC721($.assetNFT).transferFrom(caller, address(this), tokenId);
 
@@ -744,8 +941,90 @@ contract BuybackPool is
 
         emit BuybackExecuted(tokenId, caller, payout, sellerAmount, fee, basis);
 
-        // Auto re-deposit the NFT back into its source PackMachine.
-        _redeposit($, tokenId, tier, sourceMachine);
+        _holdOrRedeposit($, tokenId);
+    }
+
+    /// @dev Starts the card's hold, or returns it to its source PackMachine right away when
+    ///      holds are off or a tier needs it. A hold is never a reason for a sale to fail:
+    ///      if the check itself breaks, the card is redeposited as if holds were off.
+    function _holdOrRedeposit(
+        BuybackPoolStorage storage $,
+        uint256 tokenId
+    ) private {
+        address machine = $.tokenInfo[tokenId].sourcePackMachine;
+        if (!_isPackMachine($, machine)) {
+            emit TokenStuck(tokenId, machine);
+            return;
+        }
+        uint32 duration = $.holdDuration;
+        if (duration == 0) {
+            _redeposit($, tokenId);
+            return;
+        }
+
+        try this.redepositUnlessHoldable(tokenId) {} catch (
+            bytes memory reason
+        ) {
+            if (bytes4(reason) != BuybackPool__HoldAllowed.selector) {
+                _redeposit($, tokenId);
+                return;
+            }
+            $.heldAt[tokenId] = uint64(block.timestamp);
+            $.heldTokens.add(tokenId);
+            emit TokenHeld(tokenId, machine, block.timestamp + duration);
+        }
+    }
+
+    function _clearHold(BuybackPoolStorage storage $, uint256 tokenId) private {
+        if ($.heldTokens.remove(tokenId)) delete $.heldAt[tokenId];
+    }
+
+    /// @dev Whether taking this card out would leave one of its tiers short, in any pack that
+    ///      is on sale. Only valid while the card is in the machine, so tier sizes include it.
+    ///      Uses the tier pool sizes: `getPackAvailable` drifts above the real card count.
+    function _isNeededInPacks(
+        BuybackPoolStorage storage $,
+        uint256 tokenId
+    ) private view returns (bool) {
+        address machine = $.tokenInfo[tokenId].sourcePackMachine;
+        IPackRegistry registry = _packRegistry($);
+        uint256 mask = IPackMachine(machine).getTokenEligibility(tokenId);
+        for (uint256 packId; mask != 0; (mask >>= 1, ++packId)) {
+            if (mask & 1 == 0) continue;
+            // Nobody can pull from a pack that is off sale, so its tiers need no cards.
+            if (!registry.isPackActive(machine, packId)) continue;
+            if (registry.isPackFinished(machine, packId)) continue;
+
+            uint8 tier = IPackMachine(machine).getPackTokenTier(
+                tokenId,
+                packId
+            );
+            TierMinimumsOverride storage o = $.packTierMinimums[machine][
+                packId
+            ];
+            uint256 minimum =
+                o.isSet ? o.minimums[tier] : $.defaultTierMinimums[tier];
+            if (minimum == 0) minimum = 1;
+            uint256 size = IPackMachine(machine).getPackTierPoolSize(
+                packId,
+                tier
+            );
+            if (size <= minimum) return true;
+        }
+        return false;
+    }
+
+    function _isPackMachine(
+        BuybackPoolStorage storage $,
+        address machine
+    ) private view returns (bool) {
+        return IPackMachineFactory($.factory).isPackMachine(machine);
+    }
+
+    function _packRegistry(
+        BuybackPoolStorage storage $
+    ) private view returns (IPackRegistry) {
+        return IPackRegistry(IPackMachineFactory($.factory).packRegistry());
     }
 
     /// @dev The packs a token is attributed to, as a bitmask (bit p = pack p). Exactly the
@@ -758,40 +1037,46 @@ contract BuybackPool is
     ) private view returns (uint256) {
         uint32 packIdPlusOne = info.packIdPlusOne;
         if (packIdPlusOne != 0) return uint256(1) << (packIdPlusOne - 1);
+        return _eligibilityMask(info.sourcePackMachine, tokenId);
+    }
+
+    /// @dev The packs `machine` lists the token in, which it keeps after a win. 0 if the
+    ///      machine cannot answer.
+    function _eligibilityMask(
+        address machine,
+        uint256 tokenId
+    ) private view returns (uint256) {
         // try/catch cannot catch the decode failure of a call to an address without code.
-        if (info.sourcePackMachine.code.length == 0) return 0;
-        try
-            IPackMachine(info.sourcePackMachine).getTokenEligibility(tokenId)
-        returns (uint256 mask) {
+        if (machine.code.length == 0) return 0;
+        try IPackMachine(machine).getTokenEligibility(tokenId) returns (
+            uint256 mask
+        ) {
             return mask;
         } catch {
             return 0;
         }
     }
 
-    function _redeposit(
-        BuybackPoolStorage storage $,
-        uint256 tokenId,
-        uint8 tier,
-        address sourceMachine
-    ) private {
-        if (!IPackMachineFactory($.factory).isPackMachine(sourceMachine)) {
-            emit TokenStuck(tokenId, sourceMachine);
-            return;
-        }
+    /// @dev Deposits the card back into its source machine, which must be a PackMachine.
+    ///
+    ///      The machine remembers the card's tier in each of its packs and only needs a tier
+    ///      from here for a card it has no record of. But a deployed clone reads a remembered
+    ///      Base tier (0) as "no record" and overwrites it with the tier passed in, so a card
+    ///      won as Common in one pack would turn Common in every pack where it is Base. For a
+    ///      remembered card the tier passed is therefore 0, which leaves its tiers as they are.
+    function _redeposit(BuybackPoolStorage storage $, uint256 tokenId) private {
+        TokenBuybackInfo storage info = $.tokenInfo[tokenId];
+        address machine = info.sourcePackMachine;
+        uint8 tier = info.tier;
 
         uint256[] memory tokenIds = new uint256[](1);
         tokenIds[0] = tokenId;
         uint8[] memory tiers = new uint8[](1);
-        tiers[0] = tier;
+        tiers[0] = _eligibilityMask(machine, tokenId) == 0 ? tier : 0;
 
-        IERC721($.assetNFT).approve(sourceMachine, tokenId);
-        IPackMachine(sourceMachine).depositFromPool(
-            tokenIds,
-            tiers,
-            address(this)
-        );
+        IERC721($.assetNFT).approve(machine, tokenId);
+        IPackMachine(machine).depositFromPool(tokenIds, tiers, address(this));
 
-        emit TokenRedeposited(tokenId, sourceMachine, tier);
+        emit TokenRedeposited(tokenId, machine, tier);
     }
 }
