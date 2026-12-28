@@ -224,6 +224,8 @@ contract BuybackPool is
         address indexed sourcePackMachine,
         uint256 releaseAt
     );
+    /// @notice Emitted when the entry of a held card that had already left the pool is dropped.
+    event StaleHoldCleared(uint256 indexed tokenId);
     event HoldDurationUpdated(uint32 oldDuration, uint32 newDuration);
     event DefaultTierMinimumsUpdated(uint16[6] minimums);
     event PackTierMinimumsUpdated(
@@ -264,6 +266,8 @@ contract BuybackPool is
     error BuybackPool__UnknownPack(address machine, uint256 packId);
     error BuybackPool__BatchTooLarge(uint256 size, uint256 max);
     error BuybackPool__OnlySelf();
+    /// @notice The card is not held, or this pool still owns it.
+    error BuybackPool__HoldNotStale(uint256 tokenId);
     /// @dev Never leaves this contract: tells the caller of `redepositUnlessHoldable` that no
     ///      tier needs the card, and undoes the trial deposit.
     error BuybackPool__HoldAllowed();
@@ -434,7 +438,7 @@ contract BuybackPool is
     /// @dev    Open to anyone, and not gated by pause: a card can only go back to the machine
     ///         it came from, and only when its hold is over or a tier needs it.
     ///         Cards that are not held, still in their hold, or whose source is no longer a
-    ///         PackMachine are skipped. A failing deposit of a card that is due reverts.
+    ///         PackMachine are skipped. Any other failure reverts the whole call.
     /// @param tokenIds Up to 50 token IDs.
     /// @return released Per token, whether it went back to its machine.
     function releaseHeld(
@@ -455,9 +459,17 @@ contract BuybackPool is
             if (block.timestamp >= $.heldAt[tokenId] + $.holdDuration) {
                 _redeposit($, tokenId);
             } else {
-                // A tier may have run short since the card was held. Nothing is lost if this
-                // fails: the card is tried again once its hold is over.
-                try this.redepositUnlessHoldable(tokenId) {} catch {
+                // A tier may have run short since the card was held. Only the pool's own
+                // answer means "not yet": any other failure, running out of gas included,
+                // reverts, so a call that succeeds has released every card it could.
+                try this.redepositUnlessHoldable(tokenId) {} catch (
+                    bytes memory reason
+                ) {
+                    if (bytes4(reason) != BuybackPool__HoldAllowed.selector) {
+                        assembly ("memory-safe") {
+                            revert(add(reason, 0x20), mload(reason))
+                        }
+                    }
                     continue;
                 }
             }
@@ -698,6 +710,24 @@ contract BuybackPool is
         BuybackPoolStorage storage $ = _getStorage();
         _clearHold($, tokenId);
         IERC721($.assetNFT).transferFrom(address(this), to, tokenId);
+    }
+
+    /// @notice Drop the hold of a card this pool no longer owns: one that was burned, or
+    ///         rescued while an implementation without holds was in place. `releaseHeld`
+    ///         reverts for such a card.
+    function clearStaleHold(
+        uint256 tokenId
+    ) external onlyProtocolRole(Roles.PACK_OPERATOR_ROLE) {
+        BuybackPoolStorage storage $ = _getStorage();
+        if (!$.heldTokens.contains(tokenId))
+            revert BuybackPool__HoldNotStale(tokenId);
+        // ownerOf reverts for a burned card.
+        try IERC721($.assetNFT).ownerOf(tokenId) returns (address owner) {
+            if (owner == address(this))
+                revert BuybackPool__HoldNotStale(tokenId);
+        } catch {}
+        _clearHold($, tokenId);
+        emit StaleHoldCleared(tokenId);
     }
 
     // =========================================================================

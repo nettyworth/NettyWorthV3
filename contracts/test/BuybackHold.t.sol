@@ -801,6 +801,108 @@ contract BuybackHoldTest is Test {
         assertTrue(_isHeld(tokenId));
     }
 
+    /// @notice Too little gas must fail the release, never report success without it: an
+    ///         `eth_estimateGas` settles on the lowest gas at which the call succeeds.
+    function test_Hold_earlyReleaseNeverSucceedsWithoutReleasing() public {
+        uint256 tokenId = _winThenStock(_packs(CORE), _tiers(0), 1);
+        _setHold(HOLD);
+        _sell(tokenId);
+        _rip(CORE); // the tier is empty now, so the held card is needed
+
+        uint256 state = vm.snapshotState();
+        uint256 succeeded;
+        for (
+            uint256 gasLimit = 50_000;
+            gasLimit <= 1_500_000;
+            gasLimit += 5_000
+        ) {
+            try pool.releaseHeld{gas: gasLimit}(_ids(tokenId)) returns (
+                bool[] memory released
+            ) {
+                assertTrue(released[0], "succeeded without releasing");
+                ++succeeded;
+            } catch {}
+            vm.revertToState(state);
+        }
+        assertGt(succeeded, 0);
+    }
+
+    /// @notice A check that breaks during an early release is a visible failure, and the
+    ///         card stays held. Once its hold is over it goes back without the check.
+    function test_Hold_brokenCheckFailsAnEarlyRelease() public {
+        uint256 tokenId = _winThenStock(_packs(CORE), _tiers(0), 2);
+        _setHold(HOLD);
+        _sell(tokenId);
+        vm.mockCallRevert(
+            address(packRegistry),
+            abi.encodeWithSelector(packRegistry.isPackActive.selector),
+            "down"
+        );
+        vm.expectRevert(bytes("down"));
+        pool.releaseHeld(_ids(tokenId));
+        assertTrue(_isHeld(tokenId));
+
+        vm.warp(block.timestamp + HOLD);
+        assertTrue(_release(tokenId));
+    }
+
+    /// @notice A card that left the pool without its hold ending (a rollback to an older
+    ///         implementation and a rescue there) leaves an entry an operator can clear.
+    function test_Hold_staleHoldCanBeCleared() public {
+        uint256 tokenId = _winThenStock(_packs(CORE), _tiers(0), 2);
+        _setHold(HOLD);
+        _sell(tokenId);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BuybackPool.BuybackPool__HoldNotStale.selector,
+                tokenId
+            )
+        );
+        vm.prank(operator);
+        pool.clearStaleHold(tokenId);
+
+        vm.prank(address(pool));
+        assetNFT.transferFrom(address(pool), admin, tokenId);
+        assertTrue(_isHeld(tokenId));
+
+        vm.expectRevert();
+        vm.prank(ripper);
+        pool.clearStaleHold(tokenId);
+
+        vm.prank(operator);
+        pool.clearStaleHold(tokenId);
+        assertFalse(_isHeld(tokenId));
+        vm.warp(block.timestamp + HOLD);
+        assertFalse(_release(tokenId));
+        assertEq(assetNFT.ownerOf(tokenId), admin);
+    }
+
+    function test_Hold_staleHoldOfABurnedCardCanBeCleared() public {
+        uint256 tokenId = _winThenStock(_packs(CORE), _tiers(0), 2);
+        _setHold(HOLD);
+        _sell(tokenId);
+        vm.mockCallRevert(
+            address(assetNFT),
+            abi.encodeCall(assetNFT.ownerOf, (tokenId)),
+            abi.encodeWithSignature("OwnerQueryForNonexistentToken()")
+        );
+        vm.prank(operator);
+        pool.clearStaleHold(tokenId);
+        assertFalse(_isHeld(tokenId));
+    }
+
+    function test_Hold_clearStaleHoldNeedsAHeldCard() public {
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BuybackPool.BuybackPool__HoldNotStale.selector,
+                1
+            )
+        );
+        vm.prank(operator);
+        pool.clearStaleHold(1);
+    }
+
     // =========================================================================
     // Tiers with no record on the machine
     // =========================================================================
@@ -825,5 +927,105 @@ contract BuybackHoldTest is Test {
             )
         );
         _sell(tokenId);
+    }
+
+    // =========================================================================
+    // Random sequences
+    // =========================================================================
+
+    uint256 internal constant CARDS = 8;
+    uint256 internal constant PAYOUT = (FMV * DEFAULT_BPS) / 10_000;
+
+    /// @notice Any order of rips, sales, releases, waits and setting changes keeps every
+    ///         card in exactly one place, at its own tiers, and pays every seller in full.
+    function testFuzz_Hold_randomSequences(uint256 seed) public {
+        // Cards 1 to 8: all in Core at Base or Common, the even ones also in Elite.
+        for (uint256 i = 1; i <= CARDS; ++i) {
+            if (i % 2 == 0)
+                _depositCard(_packs(CORE, ELITE), _tiers(_coreTier(i), 0));
+            else _depositCard(_packs(CORE), _tiers(_coreTier(i)));
+        }
+        _approvePool();
+        _setHold(HOLD);
+
+        for (uint256 step; step < 24; ++step) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            uint256 action = seed % 8;
+            uint256 pick = ((seed >> 8) % CARDS) + 1;
+            if (action < 2) {
+                if (_coreSize(0) + _coreSize(1) > 0) _rip(CORE);
+            } else if (action < 4) {
+                _sellFrom(pick);
+            } else if (action < 6) {
+                _releaseAll((seed >> 32) % 3_000_000);
+            } else if (action == 6) {
+                vm.warp(block.timestamp + ((seed >> 32) % (2 * HOLD)));
+            } else {
+                _setHold(uint32((seed >> 32) % 3) * HOLD);
+                _setMinimum(uint8((seed >> 40) % 2), uint16((seed >> 48) % 4));
+            }
+            _checkCards();
+        }
+
+        // Nothing is ever stuck: once every hold is over, all held cards go back.
+        vm.warp(block.timestamp + 1 days);
+        _releaseAll(type(uint256).max);
+        (uint256[] memory left, ) = pool.getHeldTokens();
+        assertEq(left.length, 0);
+        _checkCards();
+    }
+
+    function _coreTier(uint256 tokenId) internal pure returns (uint8) {
+        return tokenId % 4 < 2 ? 0 : 1;
+    }
+
+    /// @dev Sell the first card the ripper owns, counting up from `start`.
+    function _sellFrom(uint256 start) internal {
+        for (uint256 i; i < CARDS; ++i) {
+            uint256 tokenId = ((start - 1 + i) % CARDS) + 1;
+            if (assetNFT.ownerOf(tokenId) != ripper) continue;
+            usdc.mint(address(pool), PAYOUT);
+            uint256 poolBefore = usdc.balanceOf(address(pool));
+            assertEq(_sell(tokenId), PAYOUT);
+            assertEq(poolBefore - usdc.balanceOf(address(pool)), PAYOUT);
+            return;
+        }
+    }
+
+    /// @dev Release every held card. If the call succeeds with `gasLimit`, it must have
+    ///      released the same cards as it does with plenty of gas.
+    function _releaseAll(uint256 gasLimit) internal {
+        (uint256[] memory held, ) = pool.getHeldTokens();
+        uint256 state = vm.snapshotState();
+        bool[] memory expected = pool.releaseHeld(held);
+        if (gasLimit == type(uint256).max) return;
+        vm.revertToState(state);
+        try pool.releaseHeld{gas: gasLimit}(held) returns (
+            bool[] memory released
+        ) {
+            for (uint256 i; i < held.length; ++i)
+                assertEq(released[i], expected[i]);
+        } catch {}
+    }
+
+    function _checkCards() internal view {
+        uint256 inCore;
+        uint256 inElite;
+        for (uint256 id = 1; id <= CARDS; ++id) {
+            address owner = assetNFT.ownerOf(id);
+            assertEq(_isHeld(id), owner == address(pool));
+            if (owner != address(packMachine)) {
+                assertTrue(owner == address(pool) || owner == ripper);
+                continue;
+            }
+            ++inCore;
+            assertEq(packMachine.getPackTokenTier(id, CORE), _coreTier(id));
+            if (id % 2 == 0) {
+                ++inElite;
+                assertEq(packMachine.getPackTokenTier(id, ELITE), 0);
+            }
+        }
+        assertEq(_coreSize(0) + _coreSize(1), inCore);
+        assertEq(_eliteSize(0), inElite);
     }
 }

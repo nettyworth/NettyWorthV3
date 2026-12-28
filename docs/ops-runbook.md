@@ -296,6 +296,12 @@ No script exists yet; call directly via viem or Etherscan.
 
 If a PackMachine is deregistered while holding NFTs, use `BuybackPool.rescueNFT(tokenId, recipient)` — requires `DEFAULT_ADMIN_ROLE`.
 
+### Clear a stale hold
+
+`releaseHeld` reverts for a card that is recorded as held but is no longer in the pool (burned, or rescued while an older implementation was in place). Drop the entry with `BuybackPool.clearStaleHold(tokenId)`: requires `PACK_OPERATOR_ROLE`, and reverts while the pool still owns the card.
+
+To roll back to an implementation without holds, first call `setHoldDuration(0)` and `releaseHeld` for every card in `getHeldTokens()`.
+
 ---
 
 ## 8. Upgrades (UUPS)
