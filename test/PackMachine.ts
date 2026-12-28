@@ -26,6 +26,15 @@ describe("PackMachine Integration", async function () {
   const [walletAdmin, walletOperator, walletUser, walletUser2, walletPauser] =
     await viem.getWalletClients();
 
+  /**
+   * A start time the chain has already reached. Not Date.now(): Hardhat fixes the chain's
+   * clock when the config loads, so after the Solidity tests it runs behind the wall clock.
+   */
+  async function startNow(): Promise<number> {
+    const block = await publicClient.getBlock({ blockTag: "latest" });
+    return Number(block.timestamp);
+  }
+
   const adminAddress = walletAdmin.account.address;
   const operatorAddress = walletOperator.account.address;
   const userAddress = walletUser.account.address;
@@ -224,7 +233,7 @@ describe("PackMachine Integration", async function () {
     // Create a PackMachine clone
     const startBlock = await publicClient.getBlockNumber();
     await factory.write.createPackMachine(
-      [PRICE_PER_PACK, CARDS_PER_PACK, Math.floor(Date.now() / 1000)],
+      [PRICE_PER_PACK, CARDS_PER_PACK, await startNow()],
       { account: walletOperator.account },
     );
 
@@ -690,7 +699,7 @@ describe("PackMachine Integration", async function () {
       const { factory } = await deployFullStack();
       await assert.rejects(
         factory.write.createPackMachine(
-          [PRICE_PER_PACK, CARDS_PER_PACK, Math.floor(Date.now() / 1000)],
+          [PRICE_PER_PACK, CARDS_PER_PACK, await startNow()],
           { account: walletUser.account },
         ),
       );
@@ -713,7 +722,7 @@ describe("PackMachine Integration", async function () {
       } = await deployFullStack();
 
       // Create a separate machine with future startTime
-      const futureStart = Math.floor(Date.now() / 1000) + 9999;
+      const futureStart = (await startNow()) + 9999;
       const startBlock = await publicClient.getBlockNumber();
       await factory.write.createPackMachine(
         [PRICE_PER_PACK, CARDS_PER_PACK, futureStart],
