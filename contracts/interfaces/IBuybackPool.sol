@@ -156,6 +156,9 @@ interface IBuybackPool {
         uint256[] calldata tokenIds
     ) external returns (bool[] memory released);
 
+    /// @notice Drop the hold of a card this pool no longer owns. Reverts for any other card.
+    function clearStaleHold(uint256 tokenId) external;
+
     /// @notice Set how long a bought-back card waits before it returns to the packs, in
     ///         seconds. Applies to cards already held too. 0 turns the hold off. Max 1 day.
     function setHoldDuration(uint32 duration) external;
